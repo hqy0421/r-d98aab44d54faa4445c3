@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from ..media.exchange import read_reference
-from ..media.pixels import ppm, raster, render
+from ..media.pixels import develop_field, ppm, raster, render
 from ..conform.project import Shot, rational
 
 INK = "#172129"
@@ -13,6 +13,9 @@ PAPER = "#edf0ed"
 MUTED = "#47565b"
 ACCENT = "#f4be74"
 WHITE = "#ffffff"
+SCAN_MARK = "#7bd88f"      # rows the selected field really scanned
+FILL_MARK = "#e46b35"      # rows reconstructed from the same field
+FIELD_VIEWS = (("both", "Both fields"), ("top", "Top field only"), ("bottom", "Bottom field only"))
 
 
 class Workbench:
@@ -44,6 +47,9 @@ class Workbench:
         self.project_label = tk.StringVar()
         self.go_to = tk.StringVar()
         self.roll_delta = tk.StringVar(value="1")
+        self.field_view = tk.StringVar(value="both")
+        self.row_ownership = ()
+        self.field_buttons = {}
 
         self._build_header()
         self._build_review()
@@ -83,8 +89,23 @@ class Workbench:
         for frame in (program, source):
             frame.pack(side="left", fill="y", padx=4)
         evidence.pack(side="left", fill="both", expand=True, padx=4)
-        self.program_image = tk.Label(program, bg=INK)
-        self.program_image.pack(padx=6, pady=2)
+        self.program_canvas = tk.Canvas(program, width=197, height=108, bg=INK,
+                                        borderwidth=0, highlightthickness=0)
+        self.program_canvas.pack(padx=6, pady=2)
+        self.program_canvas.bind("<Button-1>", self.read_program_row)
+        self.program_image = self.program_canvas
+        self.row_readout = ttk.Label(program, text="", wraplength=200)
+        self.row_readout.pack(padx=5)
+        field_box = ttk.Frame(program)
+        field_box.pack(pady=(2, 0))
+        ttk.Label(field_box, text="Field development").pack(anchor="w")
+        for key, label in FIELD_VIEWS:
+            button = ttk.Radiobutton(field_box, text=label, value=key,
+                                     variable=self.field_view, command=self.show_program)
+            button.pack(anchor="w")
+            self.field_buttons[key] = button
+        self.field_note = ttk.Label(field_box, text="", wraplength=200, foreground=MUTED)
+        self.field_note.pack(anchor="w", pady=(3, 0))
         ttk.Label(program, textvariable=self.identity).pack(padx=5)
         self.source_image = tk.Label(source, bg=INK)
         self.source_image.pack(padx=6, pady=2)
@@ -204,23 +225,102 @@ class Workbench:
         self._set_image("source", self.source_image, raster(reel, self.session.source_frame))
         self.source_identity.set(f"{reel.id}  ·  Film {self.session.source_frame}  ·  {reel.fps} fps")
 
+    def show_program(self):
+        """Render the program frame under the current field development mode.
+
+        The two-field render is the untouched conform image; a single-field
+        development fills missing rows from that field alone and records which
+        rows were scanned versus filled. Switching modes never moves the cursor.
+        """
+        project = self.session.project
+        sample = self.session.sample
+        mode = self.field_view.get()
+        canvas = self.program_canvas
+        canvas.delete("all")
+        self.row_ownership = ()
+        if mode == "both" or not sample.fields:
+            image = tk.PhotoImage(data=ppm(render(project, sample)), format="PPM", master=self.root)
+        else:
+            reel = project.reel(sample.reel_id)
+            rgb, ownership = develop_field(reel, sample.fields, mode)
+            image = tk.PhotoImage(data=ppm(rgb), format="PPM", master=self.root)
+            self.row_ownership = ownership
+            for item in ownership:
+                color = SCAN_MARK if item.scanned else FILL_MARK
+                canvas.create_line(0, item.row, 3, item.row, fill=color, width=1, tags="mark")
+        self.images["program"] = image
+        canvas.create_image(5, 0, anchor="nw", image=image, tags="picture")
+        self._describe_field_mode()
+        self.row_readout.configure(text="")
+
+    def _describe_field_mode(self):
+        sample = self.session.sample
+        mode = self.field_view.get()
+        if not sample.fields:
+            self.field_note.configure(text="Progressive frame: one scan owns every row.")
+            return
+        if mode == "both":
+            self.field_note.configure(
+                text="Both fields assembled; every row is the row its own field scanned.")
+            return
+        field = next(item for item in sample.fields if item.parity == mode)
+        kind = "synthetic tail fill" if field.synthetic else f"film {field.frame}"
+        self.field_note.configure(text=(
+            f"{mode.capitalize()} field alone ({kind}, tick {field.unit}). "
+            f"Green ticks: real {mode} scan rows. Orange ticks: rows filled only "
+            "from this field; the opposite field is never sampled."
+        ))
+
+    def read_program_row(self, event):
+        if not self.row_ownership:
+            self.row_readout.configure(
+                text="Both-field view: every row is the row its own capture field scanned.")
+            return
+        row = min(max(event.y, 0), 107)
+        item = self.row_ownership[row]
+        if item.scanned:
+            text = f"Row {row}: real {self.field_view.get()} scan row."
+        elif item.tail_fill:
+            text = f"Row {row}: filled — synthetic tail field, rebuilt from its own nearest scan row {item.sources[0]}."
+        elif len(item.sources) == 1:
+            text = f"Row {row}: filled from this field's edge scan row {item.sources[0]}."
+        else:
+            text = f"Row {row}: filled by averaging this field's scan rows {item.sources[0]} and {item.sources[1]}."
+        self.row_readout.configure(text=text)
+
     def refresh(self, sync_editors=False):
         project = self.session.project
         sample = self.session.sample
         self.project_label.set(f"{project.title}{' *' if self.session.dirty else ''}  ·  {project.fps} fps")
         self.go_to.set(str(sample.output))
         self.identity.set(f"Frame {sample.output}  ·  {sample.shot_id}")
-        self._set_image("program", self.program_image, render(project, sample))
+        for key, button in self.field_buttons.items():
+            if not sample.fields:
+                button.state(["disabled"])
+            else:
+                button.state(["!disabled"])
+        if not sample.fields and self.field_view.get() != "both":
+            self.field_view.set("both")
+        self.show_program()
         self._show_source()
         children = self.fields.get_children()
         if children:
             self.fields.delete(*children)
         if not sample.fields:
-            self.fields.insert("", "end", values=("Frame", int(sample.cursor), sample.frame, "All", "—"))
-        for field in sample.fields:
+            self.fields.insert("", "end", iid="frame",
+                               values=("Frame", int(sample.cursor), sample.frame, "All", "—"))
+        for index, field in enumerate(sample.fields):
             rows = "Even" if field.parity == "top" else "Odd"
             take = "Tail fill" if field.synthetic else field.occurrence
-            self.fields.insert("", "end", values=(field.parity, field.unit, field.frame, rows, take))
+            self.fields.insert("", "end", iid=f"field-{index}",
+                               values=(field.parity, field.unit, field.frame, rows, take))
+        if sample.fields and self.field_view.get() != "both":
+            selected = next(index for index, field in enumerate(sample.fields)
+                            if field.parity == self.field_view.get())
+            self.fields.selection_set(f"field-{selected}")
+            self.fields.focus(f"field-{selected}")
+        else:
+            self.fields.selection_remove(self.fields.selection())
         self.source_clock.configure(text=f"Source cursor {sample.cursor} native ticks")
         self.program_clock.configure(text=f"Program {sample.seconds} s  ·  Shot offset {sample.local}")
         self._fill_cuts()

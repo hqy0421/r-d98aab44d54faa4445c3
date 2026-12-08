@@ -1,5 +1,6 @@
 """Original moving geometric footage and scan-line assembly."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 
 from ..conform.project import RASTER_HEIGHT as HEIGHT, RASTER_WIDTH as WIDTH
@@ -49,6 +50,63 @@ def render(project, sample):
     stride = WIDTH * 3
     return b"".join(by_parity["top" if row % 2 == 0 else "bottom"][row*stride:(row+1)*stride]
                     for row in range(HEIGHT))
+
+
+@dataclass(frozen=True)
+class FieldRow:
+    """One row of a single-field development and where its pixels came from."""
+
+    row: int
+    scanned: bool
+    sources: tuple[int, ...]          # real scan rows of the SAME field supplying the pixels
+    tail_fill: bool = False
+
+
+def _field_index(parity):
+    return 0 if parity == "top" else 1
+
+
+def develop_field(reel, fields, parity):
+    """Develop one capture field into a full-height raster on its own evidence.
+
+    Rows that the field actually scanned keep their pixels. Every other row is a
+    fill row reconstructed only from the nearest scanned rows of this same field
+    (edge replication at the picture borders). The opposite field's film frame is
+    never opened, so no edge colour can be borrowed across fields. A synthetic
+    tail field owns no real scan rows and every row is reported as filled.
+    """
+    selected = next((field for field in fields if field.parity == parity), None)
+    if selected is None:
+        raise ValueError(f"The sample does not carry a {parity} field.")
+    source = raster(reel, selected.frame)
+    stride = WIDTH * 3
+    scan_rows = tuple(range(_field_index(parity), HEIGHT, 2))
+    scan_set = frozenset(scan_rows)
+    synthetic = selected.synthetic
+
+    output = bytearray(HEIGHT * stride)
+    ownership = []
+    for row in range(HEIGHT):
+        if not synthetic and row in scan_set:
+            output[row*stride:(row+1)*stride] = source[row*stride:(row+1)*stride]
+            ownership.append(FieldRow(row, True, (row,)))
+            continue
+        nearest = min(scan_rows, key=lambda candidate: abs(candidate - row))
+        # An interior fill sits exactly halfway between two same-field scan rows.
+        partner = min((candidate for candidate in scan_rows if candidate != nearest),
+                      key=lambda candidate: abs(candidate - row), default=None)
+        if partner is not None and abs(partner - row) == abs(nearest - row):
+            donors = tuple(sorted((nearest, partner)))   # average the two neighbours
+        else:
+            donors = (nearest,)                          # border: replicate edge row
+        if len(donors) == 1:
+            line = source[donors[0]*stride:(donors[0]+1)*stride]
+        else:
+            upper, lower = (source[index*stride:(index+1)*stride] for index in donors)
+            line = bytes((upper[index] + lower[index]) // 2 for index in range(stride))
+        output[row*stride:(row+1)*stride] = line
+        ownership.append(FieldRow(row, False, donors, synthetic))
+    return bytes(output), tuple(ownership)
 
 
 def ppm(rgb):

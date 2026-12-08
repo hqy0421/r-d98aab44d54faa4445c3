@@ -23,6 +23,10 @@ The default project, **Station light study**, combines 24000/1001 fps film, a pr
 
 A program slot samples from the left edge of its time interval. Each shot advances by the reel's native clock rate × speed / program fps. A progressive reel has one native tick per film frame. A repeated-field reel has one native tick per capture field and a transport rate based on the mean field count in its cycle. The integer part of the address selects the first field and the following tick provides the opposite scan lines. At the end of a reel, an unmatched field is completed from the same film frame and marked as tail fill. Output implied by this model is a conform reference image, not a decoded or broadcast-ready video stream.
 
+### Single-field development
+
+When checking comb edges, open **Top field only** or **Bottom field only** under the program frame instead of reading the mixed two-field picture. The chosen field keeps its own scanned rows; every missing row is a fill reconstructed only from that same field's nearest scan rows — the average of the two neighbours in the picture interior, edge replication at the borders. The other field's film frame is never opened, so its edge colour cannot leak into a fill. A gutter tick marks each raster row: green for a row the field really scanned, orange for a filled row; click any row for its provenance, and the scan-order table highlights the developed field. A synthetic tail field shows every row as filled. **Both fields** returns to the untouched assembled raster. The development mode changes the display only — the program cursor, the source panel and the exported reference stay on the same frame, and switching back restores the identical two-field image. Progressive frames own every row, so the field choices are disabled there.
+
 ## Checks
 
 ```sh
